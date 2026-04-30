@@ -1,0 +1,1270 @@
+I've forked this repo under my own user on GitHub. How does entire store transcripts and the metadata in a checkpoint? When is a checkpoint made? How are all the agent steps documented? Explore with as many subagents as necessary to answer these questions.
+
+---
+
+<task-notification>
+<task-id>accb93cd347bcd1fe</task-id>
+<tool-use-id>REDACTED</tool-use-id>
+<output-file>/tmp/claude-1000/-home-minttea-codebases-entireio--cli/6a15e975-f479-4067-9c66-6b3f5e8e4e1b/tasks/accb93cd347bcd1fe.output</output-file>
+<status>completed</status>
+<summary>Agent "Storage layout for transcripts/metadata" completed</summary>
+<result>Excellent! Now I have a comprehensive understanding. Let me create a detailed technical summary based on all the code I've read:
+
+## ENTIRE CLI Checkpoint Storage: On-Disk &amp; In-Git Layout
+
+This comprehensive technical summary documents how the `entire` CLI physically stores checkpoint transcripts and metadata across both the shadow branch strategy and the permanent entire/checkpoints/v1 branch.
+
+---
+
+### 1. SHADOW BRANCH LAYOUT (Temporary Checkpoints)
+
+#### Directory Structure
+**Shadow branches** named `entire/&lt;commit[:7]&gt;-&lt;worktreeHash[:6]&gt;` store full checkpoint state in `.entire/metadata/&lt;session-id&gt;/`:
+
+```
+.entire/metadata/&lt;session-id&gt;/
+├── full.jsonl           # Session transcript (JSONL, one line per message)
+├── prompt.txt           # User prompts concatenated
+├── tasks/
+│   └── &lt;tool-use-id&gt;/
+│       ├── checkpoint.json      # Task checkpoint metadata
+│       ├── agent-&lt;agent-id&gt;.jsonl  # Subagent transcript (optional)
+│       └── checkpoints/
+│           └── &lt;seq&gt;-&lt;tool-use-id&gt;.json  # Incremental checkpoints
+```
+
+**Code Location:** `manual_commit_git.go` lines 52-146 (`WriteTemporary`), 237-301 (`WriteTemporaryTask`)
+
+#### Files Written on Shadow Branch
+
+1. **full.jsonl** (Session Transcript)
+   - JSONL format (one JSON object per line)
+   - Created from live transcript file or extracted from previous shadow branch commit
+   - Scope: Either full session transcript or checkpoint-delta (lines CheckpointTranscriptStart onwards)
+   - **Written by:** `temporary.go` line 399 (`writeTranscript`)
+   - **Chunked:** If &gt;100KB, split into `full_0.jsonl`, `full_1.jsonl`, etc., then reassembled on read
+
+2. **prompt.txt**
+   - User prompts from the session, concatenated
+   - **Written by:** `committed.go` line 436 (`writePrompts`)
+
+3. **tasks/&lt;tool-use-id&gt;/checkpoint.json** (Task Metadata)
+   - JSON object with fields: `session_id`, `tool_use_id`, `checkpoint_uuid`, `agent_id`
+   - **Emitted by:** `manual_commit_git.go` line 411 when writing task checkpoint
+   - **Code:** Creates blob with task metadata structure
+
+4. **tasks/&lt;tool-use-id&gt;/agent-&lt;agent-id&gt;.jsonl** (Subagent Transcript)
+   - Redacted subagent transcript in JSONL format
+   - **Written by:** `committed.go` line 272 when available
+   - **Redaction:** JSONL-aware via `redact.JSONLBytes`, fallback to plain string redaction
+
+5. **tasks/&lt;tool-use-id&gt;/checkpoints/&lt;seq&gt;-&lt;tool-use-id&gt;.json** (Incremental)
+   - For incremental checkpoints during task execution
+   - Contains: `type`, `tool_use_id`, `timestamp`, `data` (tool_input)
+   - **Written by:** `committed.go` line 222 during task execution
+
+#### Write Order for Shadow Checkpoints
+1. Shadow branch created or opened via `getOrCreateShadowBranch` (line 684)
+2. Tree built from modified/new/deleted files via `buildTreeWithChanges` (line 717)
+3. Metadata directory added to tree via `addDirectoryToChanges` (line 953)
+4. Commit created with trailers via `createCommit` (line 793)
+5. Branch reference updated via `repo.Storer.SetReference` (line 138)
+
+#### Commit Trailers on Shadow Branch
+**Code:** `trailers.go` lines 226-247
+
+```
+Entire-Metadata: .entire/metadata/&lt;session-id&gt;
+Entire-Session: &lt;session-id&gt;
+Entire-Strategy: manual-commit
+```
+
+For task checkpoints, `Entire-Metadata-Task` replaces `Entire-Metadata`:
+```
+Entire-Metadata-Task: .entire/metadata/&lt;session-id&gt;/tasks/&lt;tool-use-id&gt;
+Entire-Session: &lt;session-id&gt;
+Entire-Strategy: manual-commit
+```
+
+---
+
+### 2. SESSION STATE FILE (`.git/entire-sessions/&lt;session-id&gt;.json`)
+
+#### Location
+`.git/entire-sessions/&lt;session-id&gt;.json` (shared across all worktrees via git common dir)
+
+**Code:** `session_state.go` lines 18-29 (file path construction)
+
+#### SessionState Fields (Type Definition)
+**Code:** `cmd/entire/cli/session/state.go` lines 39-200
+
+| Field | Type | Purpose |
+|-------|------|---------|
+| `session_id` | string | Unique session identifier |
+| `cli_version` | string | CLI version that created session |
+| `base_commit` | string | Current shadow branch base (migrates on rebase/pull) |
+| `attribution_base_commit` | string | Original commit for attribution (persists across migration) |
+| `worktree_path` | string | Absolute path to worktree root |
+| `worktree_id` | string | Internal git worktree ID (empty for main) |
+| `started_at` | time.Time | Session start timestamp |
+| `ended_at` | *time.Time | Session end timestamp (nil if active) |
+| `phase` | Phase | Lifecycle state (IDLE, ACTIVE, ENDED) |
+| `turn_id` | string | Current agent turn identifier (12-hex) |
+| `turn_checkpoint_ids` | []string | All checkpoints condensed in current turn |
+| `step_count` | int | Number of checkpoints created |
+| `checkpoint_transcript_start` | int | Transcript line offset at last checkpoint |
+| `checkpoint_transcript_size` | int64 | Byte size of transcript at last checkpoint |
+| `compact_transcript_start` | int | transcript.jsonl line offset at last checkpoint |
+| `files_touched` | []string | All modified/created/deleted files |
+| `last_checkpoint_id` | id.CheckpointID | Most recent checkpoint ID (12-hex) |
+| `last_checkpoint_commit_hash` | string | Exact commit SHA carrying the checkpoint |
+| `fully_condensed` | bool | True if fully persisted (no carry-forward) |
+| `agent_type` | types.AgentType | Agent name (e.g., "Claude Code") |
+| `model_name` | string | LLM model identifier |
+| `token_usage` | *agent.TokenUsage | Accumulated token counts |
+| `transcript_path` | string | Path to live transcript file |
+| `last_prompt` | string | Most recent user prompt (truncated) |
+| `prompt_attributions` | []PromptAttribution | Per-prompt user/agent line attribution |
+| `pending_prompt_attribution` | *PromptAttribution | Attribution calculated at prompt start (moved to attributions on SaveStep) |
+
+#### PromptAttribution Fields
+**Code:** `session/state.go` lines 205-232
+
+| Field | Purpose |
+|-------|---------|
+| `checkpoint_number` | Which checkpoint this was recorded before (1-indexed) |
+| `user_lines_added` | Lines added by user since last checkpoint |
+| `user_lines_removed` | Lines removed by user since last checkpoint |
+| `agent_lines_added` | Total agent lines added so far (base → last checkpoint) |
+| `agent_lines_removed` | Total agent lines removed so far |
+| `user_added_per_file` | Per-file user additions for accurate modification tracking |
+| `user_removed_per_file` | Per-file user removals |
+
+#### Persistence
+- **Atomic write:** Write to `.json.tmp`, rename to `.json`
+- **Created:** At `InitializeSession` (line 282 in `manual_commit_session.go`)
+- **Updated:** After `SaveStep` (line 157 in `manual_commit_git.go`)
+- **Cleared:** On session completion or rewind
+
+---
+
+### 3. CONDENSED BRANCH: `entire/checkpoints/v1` (Permanent Metadata)
+
+#### Directory Structure
+Checkpoints stored at sharded path `&lt;checkpoint-id[:2]&gt;/&lt;checkpoint-id[2:]&gt;/`:
+
+```
+entire/checkpoints/v1 branch tree:
+├── a3/
+│   └── b2c4d5e6f7/
+│       ├── metadata.json              # CheckpointSummary (root metadata, aggregated stats)
+│       ├── 1/                         # First session (numbered subdirectories)
+│       │   ├── metadata.json          # CommittedMetadata (session-specific, includes initial_attribution)
+│       │   ├── full.jsonl             # or full_0.jsonl, full_1.jsonl (chunked)
+│       │   ├── prompt.txt
+│       │   └── content_hash.txt       # sha256:&lt;hex&gt; of full.jsonl
+│       ├── 2/                         # Second session (multi-session checkpoints)
+│       ├── 3/
+│       └── tasks/
+│           └── &lt;tool-use-id&gt;/
+│               ├── checkpoint.json     # Task metadata
+│               ├── agent-&lt;agent-id&gt;.jsonl  # Subagent transcript
+│               └── checkpoints/
+│                   └── &lt;seq&gt;-&lt;tool-use-id&gt;.json
+```
+
+#### CheckpointID Generation
+**12-character lowercase hex ID**
+
+- **Generation:** `id.Generate()` creates 6 random bytes → 12-hex string
+- **Code:** `checkpoint/id/id.go` line 53
+- **Validation:** Pattern `[0-9a-f]{12}` (line 24)
+- **Path:** `CheckpointID.Path()` returns `&lt;id[:2]&gt;/&lt;id[2:]&gt;` (line 83)
+
+**Generation Timing:**
+- During `PostCommit` hook when condensing a session
+- **Code:** `manual_commit_hooks.go` line 465
+
+**Appearances:**
+- In `Entire-Checkpoint` trailer on user's active-branch commit
+- In sharded directory path on `entire/checkpoints/v1`
+- In checkpoint metadata files
+- In session state as `last_checkpoint_id`
+
+#### Metadata Files (CheckpointSummary)
+
+**Path:** `&lt;shard&gt;/metadata.json`
+
+**Type Definition:** `checkpoint.go` lines 520-530
+
+```go
+type CheckpointSummary struct {
+    CheckpointID        id.CheckpointID        // 12-hex ID
+    Strategy            string                 // "manual-commit"
+    Branch              string                 // Branch name where created
+    CheckpointsCount    int                    // Total checkpoints across all sessions
+    FilesTouched        []string               // All modified files
+    Sessions            []SessionFilePaths     // Array of session metadata paths
+    TokenUsage          *agent.TokenUsage      // Aggregated token usage
+    CombinedAttribution *InitialAttribution    // Holistic attribution across sessions
+}
+```
+
+**SessionFilePaths:**
+```go
+type SessionFilePaths struct {
+    Metadata    string  // e.g., "/a3/b2c4d5e6f7/1/metadata.json"
+    Transcript  string  // e.g., "/a3/b2c4d5e6f7/1/full.jsonl"
+    ContentHash string  // e.g., "/a3/b2c4d5e6f7/1/content_hash.txt"
+    Prompt      string  // e.g., "/a3/b2c4d5e6f7/1/prompt.txt"
+}
+```
+
+**Code:** `committed.go` lines 318-382 (`writeStandardCheckpointEntries`)
+
+#### Session-Specific Metadata (CommittedMetadata)
+
+**Path:** `&lt;shard&gt;/&lt;index&gt;/metadata.json`
+
+**Type Definition:** `checkpoint.go` lines 431-480
+
+```go
+type CommittedMetadata struct {
+    CheckpointID                  id.CheckpointID      // 12-hex ID
+    SessionID                     string
+    Strategy                      string               // "manual-commit"
+    CreatedAt                     time.Time
+    Branch                        string               // Branch where created
+    CheckpointsCount              int                  // Checkpoints in THIS session
+    FilesTouched                  []string
+    Agent                         types.AgentType      // "Claude Code", "Cursor", etc.
+    Model                         string               // LLM model (e.g., "claude-sonnet-4-20250514")
+    TurnID                        string               // Correlates checkpoints from same turn
+    IsTask                        bool                 // Task checkpoint flag
+    ToolUseID                     string               // For task checkpoints
+    TranscriptIdentifierAtStart   string               // Last identifier when checkpoint started
+    CheckpointTranscriptStart     int                  // Transcript line offset at checkpoint start
+    TokenUsage                    *agent.TokenUsage
+    SessionMetrics                *SessionMetrics      // Duration, turns, context usage
+    Summary                       *Summary             // AI-generated summary (optional)
+    InitialAttribution            *InitialAttribution  // Line-level attribution at commit time
+    PromptAttributions            json.RawMessage      // Raw prompt attributions (diagnostic)
+}
+```
+
+**Code:** `committed.go` line 387 (`writeSessionToSubdirectory`)
+
+#### Transcript Content (full.jsonl)
+
+**Format:** JSONL (one JSON object per line)
+
+**Sources:**
+1. Agent transcript (Claude, Cursor, Gemini, etc.) → redacted via `redact.JSONLBytes`
+2. Live transcript file read directly
+3. Shadow branch checkpoint tree (extracted from previous checkpoint)
+
+**Scope:**
+- Full session transcript OR
+- Delta from last checkpoint (lines CheckpointTranscriptStart onwards)
+
+**Code:** `committed.go` line 399 (`writeTranscript`)
+
+**Chunking:** For transcripts &gt;100KB:
+- Split into chunks `full_0.jsonl`, `full_1.jsonl`, etc.
+- Each chunk is a separate git blob
+- Reassembled on read via `readTranscriptFromTree`
+
+#### Prompts (prompt.txt)
+
+**Format:** Plain text, prompts concatenated
+
+**Extraction:** From `sessionData.Prompts` (collected during session or from shadow branch)
+
+**Code:** `committed.go` line 436 (`writePrompts`)
+
+#### content_hash.txt
+
+**Format:** `sha256:&lt;hex-digest&gt;`
+
+**Computation:**
+1. Chunk transcript into blocks
+2. Compute SHA256 of each chunk
+3. Concatenate all hashes as hex strings
+4. Compute SHA256 of concatenated hashes → **content_hash**
+
+**Code:** `committed.go` line 450 (writes content hash blob)
+
+**Used by:**
+- Deduplication (same transcript = same content_hash)
+- Transcript integrity verification
+
+---
+
+### 4. COMMIT TRAILERS (Manual-Commit Strategy)
+
+#### Shadow Branch Commits
+**Applied to commits on `entire/&lt;commit&gt;-&lt;worktreeID&gt;` branches**
+
+```
+Entire-Metadata: .entire/metadata/&lt;session-id&gt;
+Entire-Session: &lt;session-id&gt;
+Entire-Strategy: manual-commit
+```
+
+For task checkpoints:
+```
+Entire-Metadata-Task: .entire/metadata/&lt;session-id&gt;/tasks/&lt;tool-use-id&gt;
+Entire-Session: &lt;session-id&gt;
+Entire-Strategy: manual-commit
+```
+
+**Code:** `trailers.go` lines 226-247
+
+#### Active-Branch Commits (User Commits)
+**Applied to commits on the user's active branch (e.g., `main`, `feature/xyz`)**
+
+```
+Entire-Checkpoint: &lt;12-hex-id&gt;
+```
+
+**Appended via:** `trailers.AppendCheckpointTrailer` (line 267)
+
+**Trailer-aware insertion:**
+- If message already has trailer block, append directly
+- Otherwise, add blank line before trailer section
+
+**Code:** `trailers.go` lines 264-300
+
+#### Metadata Branch Commits (`entire/checkpoints/v1`)
+**Applied to commits on the `entire/checkpoints/v1` branch**
+
+Implicitly carries:
+- Reference to shadow branch: `EphemeralBranchTrailerKey` (line 43)
+- Agent identifier: `AgentTrailerKey` (line 50)
+
+**Built by:** `buildCommitMessage` in `committed.go`
+
+---
+
+### 5. WRITE ORDER DURING CONDENSATION
+
+**Triggered by:** `PostCommit` hook when user commits with `git commit`
+
+**Execution:** `CondenseSession` in `manual_commit_condensation.go` (line 123)
+
+**Order:**
+
+1. **Extract session data** (line 140-151)
+   - Read shadow branch OR live transcript
+   - Determine files touched, prompts, token usage
+
+2. **Validate content** (line 164-186)
+   - Skip if no transcript AND no files
+   - Filter files to touch against committed files
+   - Skip if post-redaction empty
+
+3. **Redact transcript** (line 184)
+   - `redactSessionTranscript` via `redact.JSONLBytes`
+
+4. **Calculate attribution** (line 204-215)
+   - Compare checkpoint tree vs committed tree
+   - Generate InitialAttribution object
+
+5. **Generate summary** (line 222-223)
+   - Optional AI-generated summary (if enabled)
+   - Calls external summarizer or built-in agents
+
+6. **Build compact transcript** (line 251-257)
+   - External agent: call `CompactTranscript` subcommand
+   - Built-in agents: use internal compactor
+   - Entire Transcript Format (JSONL)
+
+7. **Write v1 (primary store)** (line 263-271)
+   - `store.WriteCommitted` writes to `entire/checkpoints/v1`
+   - Creates CheckpointSummary and CommittedMetadata
+
+8. **Write v2 (optional)** (line 274-287)
+   - If v2 checkpoints enabled: parallel write to `/main`
+   - Task metadata written separately
+
+9. **Create commit on sessions branch** (line 132-142)
+   - Build tree with all checkpoint files
+   - Create commit with message
+   - Update `entire/checkpoints/v1` branch ref
+
+10. **Delete shadow branch** (line 374-388)
+    - Via `git branch -D` CLI (not go-git) for persistence
+
+11. **Update session state** (line 134-161 in `manual_commit_git.go`)
+    - Set `LastCheckpointID`
+    - Set `LastCheckpointCommitHash`
+    - Advance `CheckpointTranscriptStart`
+    - Clear `PromptAttributions` bookkeeping
+
+---
+
+### 6. CHECKPOINT ID LIFECYCLE
+
+**Generation Location:** `PostCommit` hook (manual_commit_hooks.go line 465)
+
+**Appearances:**
+
+1. **Trailer on active-branch commit**
+   - Format: `Entire-Checkpoint: &lt;12-hex-id&gt;`
+   - Survives git amend, rebase, cherry-pick
+
+2. **Sharded directory path on entire/checkpoints/v1**
+   - Format: `&lt;id[:2]&gt;/&lt;id[2:]&gt;/`
+   - Example: `a3b2c4d5e6f7` → `a3/b2c4d5e6f7/`
+
+3. **In CheckpointSummary metadata.json**
+   - Field: `checkpoint_id`
+
+4. **In CommittedMetadata (session-specific metadata.json)**
+   - Field: `checkpoint_id`
+
+5. **In session state file**
+   - Field: `last_checkpoint_id` (preserved for trailer restoration on amend)
+
+**Persistence:** 12 lowercase hex chars (52-bit random, 2^48 combinations)
+
+---
+
+### 7. TASK/SUBAGENT CHECKPOINT NESTING
+
+**Shadow Branch Layout:**
+```
+.entire/metadata/&lt;session-id&gt;/tasks/&lt;tool-use-id&gt;/
+├── checkpoint.json                          # Task metadata
+├── agent-&lt;agent-id&gt;.jsonl                   # Subagent transcript
+└── checkpoints/
+    ├── 001-&lt;tool-use-id&gt;.json              # Incremental 1
+    ├── 002-&lt;tool-use-id&gt;.json              # Incremental 2
+    └── ...
+```
+
+**Committed Branch Layout (entire/checkpoints/v1):**
+```
+&lt;shard&gt;/tasks/&lt;tool-use-id&gt;/
+├── checkpoint.json
+├── agent-&lt;agent-id&gt;.jsonl
+└── checkpoints/
+    ├── 001-&lt;tool-use-id&gt;.json
+    ├── 002-&lt;tool-use-id&gt;.json
+    └── ...
+```
+
+**Incremental vs Final:**
+- **Incremental:** Written during task execution, contains tool_input snapshot
+- **Final:** Written when task completes, contains full agent transcript + checkpoint metadata
+
+**Code:** `committed.go` lines 206-214 (task checkpoint routing)
+
+---
+
+### 8. FILE WRITE MECHANICS
+
+#### Blob Creation
+**Function:** `CreateBlobFromContent` (committed.go reference)
+
+- Creates git blob object from bytes
+- Computes SHA-1 hash
+- Stores in object database
+
+**For redacted content:** Uses `redact.JSONLBytes` or `redact.Bytes` before blob creation
+
+#### Tree Surgery (vs Flatten)
+**Optimization:** Only modified checkpoint subtree reconstructed
+
+- Read checkpoint subtree from existing tree
+- Apply changes (add/delete entries)
+- Build new checkpoint subtree
+- Splice into root tree at shard location via `UpdateSubtree`
+
+**Code:** `committed.go` lines 176-204 (`spliceCheckpointSubtree`)
+
+**Benefit:** O(depth + changed-files) instead of O(all-files)
+
+#### Git Worktree Awareness
+**Shadow branch naming:** `entire/&lt;commit[:7]&gt;-&lt;worktreeHash[:6]&gt;`
+
+- Prevents collision when same commit checked out in multiple worktrees
+- `worktreeHash = SHA256(&lt;worktreeID&gt;)[:6]`
+
+**Code:** `temporary.go` line 649 (`ShadowBranchNameForCommit`)
+
+---
+
+### 9. MULTI-SESSION CHECKPOINTS
+
+**Multiple sessions in single commit:**
+- Numbered subdirectories: `1/`, `2/`, `3/`, ...
+- Root `metadata.json` maintains `Sessions[]` array with paths to each
+
+**Session index determination:**
+- If session ID already in summary, reuse existing slot
+- Otherwise, append new session
+
+**Code:** `committed.go` lines 330-331 (`findSessionIndex`)
+
+**Use case:** Concurrent sessions on same base commit or squash merges aggregating sessions
+
+---
+
+### 10. CONTENT HASH AND TRANSCRIPT INTEGRITY
+
+#### Computation
+1. Chunk transcript (agent-specific rules)
+2. Compress each chunk with zlib
+3. Write to blob store
+4. Compute SHA-1 of each chunk hash
+5. Concatenate all hashes → compute final SHA256
+6. Store as `sha256:&lt;hex&gt;` in content_hash.txt
+
+**Code:** `committed.go` line 450 (reference to chunking + hashing)
+
+#### Purpose
+- Deduplication detection
+- Transcript integrity verification
+- Cross-repository checkpoint matching
+
+---
+
+### SUMMARY TABLE: File Locations and Sources
+
+| File | Location | Format | Source | Code |
+|------|----------|--------|--------|------|
+| full.jsonl | shadow &amp; committed | JSONL | Agent transcript | temporary.go:399, committed.go:399 |
+| prompt.txt | shadow &amp; committed | Text | SessionData.Prompts | committed.go:436 |
+| metadata.json (checkpoint) | committed root | JSON | CheckpointSummary | committed.go:382 |
+| metadata.json (session) | committed/1..N/ | JSON | CommittedMetadata | committed.go:359 |
+| content_hash.txt | committed/1..N/ | Text | SHA256 of chunks | committed.go:450 |
+| checkpoint.json | tasks/&lt;tool-use-id&gt;/ | JSON | Task metadata | committed.go:249 |
+| agent-&lt;id&gt;.jsonl | tasks/&lt;tool-use-id&gt;/ | JSONL | Subagent transcript | committed.go:272 |
+| .json.tmp → .json | .git/entire-sessions/ | JSON | SessionState | session_state.go:83-89 |
+
+---
+
+All code locations are absolute paths within `/home/minttea/codebases/entireio--cli/cmd/entire/cli/` unless otherwise noted.</result>
+<usage><total_tokens>89065</total_tokens><tool_uses>25</tool_uses><duration_ms>97706</duration_ms></usage>
+</task-notification>
+
+---
+
+<task-notification>
+<task-id>a391a6a62f883cc22</task-id>
+<tool-use-id>REDACTED</tool-use-id>
+<output-file>/tmp/claude-1000/-home-minttea-codebases-entireio--cli/6a15e975-f479-4067-9c66-6b3f5e8e4e1b/tasks/a391a6a62f883cc22.output</output-file>
+<status>completed</status>
+<summary>Agent "Checkpoint trigger lifecycle" completed</summary>
+<result>Perfect! Now I have enough information to create a comprehensive report. Let me compile the findings:
+
+## Checkpoint Creation Timeline &amp; Event-Trigger Analysis
+
+Based on my investigation of the entire CLI codebase, here's the comprehensive mapping of when checkpoints are created and what triggers them:
+
+### 1. STRATEGY INTERFACE: StepContext &amp; TaskStepContext
+
+**File:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/strategy/strategy.go:120-243`
+
+#### StepContext (TurnEnd checkpoint)
+Carries:
+- `SessionID`: Session identifier
+- `ModifiedFiles`, `NewFiles`, `DeletedFiles`: File changes (extracted from transcript + git, already filtered)
+- `MetadataDir` / `MetadataDirAbs`: Session metadata directory
+- `CommitMessage`: Generated from last prompt
+- `TranscriptPath`: Path to main transcript
+- `AuthorName`, `AuthorEmail`: Git author for shadow branch commits
+- `AgentType`: Agent identifier (Claude Code, Cursor, etc.)
+- `StepTranscriptIdentifier`, `StepTranscriptStart`: Transcript position tracking for offset parsing
+- `TokenUsage`: Input/output tokens for this step
+
+#### TaskStepContext (SubagentEnd checkpoint)
+Carries:
+- `SessionID`, `ToolUseID`: Session + subagent invocation IDs
+- `AgentID`: Subagent instance identifier
+- `ModifiedFiles`, `NewFiles`, `DeletedFiles`: File changes from subagent
+- `TranscriptPath`, `SubagentTranscriptPath`: Main transcript + subagent transcript
+- `CheckpointUUID`: For transcript truncation on rewind
+- `SubagentType`, `TaskDescription`: For descriptive commit messages (e.g., "dev", "reviewer")
+- `IsIncremental`: True for mid-task checkpoints (TodoWrite, Edit, Write), false for final task completion
+- `IncrementalSequence`, `IncrementalType`, `IncrementalData`: Details for incremental checkpoints
+
+---
+
+### 2. SESSION PHASE STATE MACHINE
+
+**File:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/session/phase.go:15-273`
+
+#### Phases
+- **IDLE**: Session initialized but agent not actively working
+- **ACTIVE**: Agent is processing a prompt
+- **ENDED**: Session terminated (user killed it or SessionEnd hook fired)
+
+#### Events (state machine inputs)
+1. `EventTurnStart` (line 55): User submits prompt
+2. `EventTurnEnd` (line 56): Agent finishes turn
+3. `EventGitCommit` (line 57): User commits (PostCommit hook fires)
+4. `EventSessionStart` (line 58): Session begins (SessionStart hook)
+5. `EventSessionStop` (line 59): Session ends (SessionEnd hook)
+6. `EventCompaction` (line 60): Agent compresses context (PreCompress hook)
+
+#### Transitions &amp; Condensation Actions
+
+**From IDLE phase (lines 155-190):**
+- `EventGitCommit` (no rebase): **ActionCondense** → calls `HandleCondense()` → `CondenseSession()`
+- `EventCompaction`: **ActionCondenseIfFilesTouched** → same path
+
+**From ACTIVE phase (lines 192-232):**
+- `EventGitCommit` (no rebase): **ActionCondense** → `CondenseSession()`
+- `EventCompaction`: **ActionCondenseIfFilesTouched** → `CondenseSession()`
+- `EventTurnEnd`: Transitions to IDLE, **ActionUpdateLastInteraction**
+
+**From ENDED phase (lines 235-272):**
+- `EventGitCommit` with files: **ActionCondenseIfFilesTouched** → `CondenseSession()`
+- `EventGitCommit` with no files: **ActionDiscardIfNoFiles** → skip condensation
+- `EventTurnStart`: Re-enters ACTIVE, **ActionClearEndedAt**
+
+---
+
+### 3. EVENT → HOOK HANDLER → STRATEGY CALL CHAIN
+
+**File:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/lifecycle.go`
+
+#### Agent Lifecycle Events → Handlers
+
+| Agent Event | Handler | File:Lines | Strategy Call | Creates Checkpoint |
+|---|---|---|---|---|
+| **SessionStart** | `handleLifecycleSessionStart()` | 65-109 | `strat.InitializeSession()` | No (setup only) |
+| **TurnStart** | `handleLifecycleTurnStart()` | 140-273 | `CapturePrePromptState()` | No (captures baseline) |
+| **TurnEnd** | `handleLifecycleTurnEnd()` | 279-590 | `strat.SaveStep()` @ 562 | **YES** → Shadow branch + session state |
+| **Compaction** | `handleLifecycleCompaction()` | 592-622 | `session.Transition(EventCompaction)` | Deferred (via phase machine) |
+| **SessionEnd** | `handleLifecycleSessionEnd()` | 625-661 | `strat.CondenseAndMarkFullyCondensed()` @ 654 | **YES** → Immediate condensation |
+| **SubagentStart** | `handleLifecycleSubagentStart()` | 664-679 | `CapturePreTaskState()` | No (captures baseline) |
+| **SubagentEnd** | `handleLifecycleSubagentEnd()` | 682-811 | `strat.SaveTaskStep()` @ 805 | **YES** → Shadow branch task checkpoint |
+
+#### Git Hook → Handler → Strategy Call
+
+**File:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/strategy/manual_commit_hooks.go`
+
+| Git Hook | Handler Method | File:Lines | What It Does | Checkpoint |
+|---|---|---|---|---|
+| `prepare-commit-msg` | `PrepareCommitMsg()` | 355-553 | Adds `Entire-Checkpoint` trailer to commit (if sessions found with content) | No |
+| `post-commit` | `PostCommit()` | 875-1040 | Reads trailer, triggers phase state machine via `EventGitCommit`, calls action handlers | **YES** (via HandleCondense actions) |
+| `post-rewrite` | `PostRewrite()` | 188-248 | Updates session BaseCommit after rebase/amend (migrates shadow branch) | No |
+
+---
+
+### 4. CHECKPOINT CREATION MECHANICS
+
+#### **A. Temporary Checkpoints (Shadow Branch)**
+
+**SaveStep:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/strategy/manual_commit_git.go:24-186`
+
+- **Trigger:** `TurnEnd` event → `handleLifecycleTurnEnd()` @ line 562
+- **Files:** Metadata files copied to `.entire-sessions/&lt;session-id&gt;/`
+- **Git write:** `store.WriteTemporary()` creates shadow branch commit
+  - Branch: `entire/&lt;base-commit[:7]&gt;-&lt;worktree-id&gt;`
+  - Commits metadata + file list to unrelated tree
+  - **Guard:** Deduplication — skipped if no changes (line 121)
+  - Increments `state.StepCount` (line 134)
+  - Tracks `FilesTouched` (line 144)
+- **Returns:** Early if result.Skipped == true (line 121-130)
+
+#### **B. Condensed Checkpoints (Permanent Storage)**
+
+**CondenseSession:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/strategy/manual_commit_condensation.go:123-300+`
+
+- **Triggers:**
+  1. **User git commit** (most common): `PostCommit` hook → `EventGitCommit` → `HandleCondense()` / `HandleCondenseIfFilesTouched()` @ lines 691-745
+  2. **Session end**: `SessionEnd` hook → `handleLifecycleSessionEnd()` → `CondenseAndMarkFullyCondensed()` @ line 654
+  3. **Compaction mid-turn**: `PreCompress` hook → `EventCompaction` → `ActionCondenseIfFilesTouched` → `HandleCondenseIfFilesTouched()`
+  
+- **Output location:** `entire/checkpoints/v1/&lt;id[:2]&gt;/&lt;id[2:]&gt;/`
+  - `metadata.jsonl`: Session metadata (token usage, files touched, etc.)
+  - `full.jsonl`: Complete transcript (one JSONL line per input record)
+  - `checkpoint.json`: Index file (session_id, tool_use_id, checkpoint_uuid for rewind)
+
+- **Guards:**
+  - **Guard 1 (line 171-180):** Skip if no transcript AND no files → early return (skipped result)
+  - **Guard 2 (line 693-716, 721-745):** `shouldCondenseWithOverlapCheck()` @ line 753
+    - **ACTIVE + recent interaction:** Skip overlap check, auto-condense (line 772-779)
+    - Exception: If other sessions claim committed files and this session has no tracked files, skip (read-only gate)
+    - **Stale ACTIVE / IDLE / ENDED:** Require file overlap evidence (line 781-804)
+  - **Guard 3 (line 166-167):** Skip if rebase/cherry-pick in progress (line 934-943)
+
+- **File attribution:**
+  - Primary: Transcript-extracted modified files
+  - Fallback: git status modified files
+  - Filters out already-committed files @ line 505 (lifecycle.go)
+
+---
+
+### 5. TASK CHECKPOINTS (SaveTaskStep)
+
+**File:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/strategy/manual_commit_git.go:190-315`
+
+- **Trigger:** `SubagentEnd` event → `handleLifecycleSubagentEnd()` @ line 805
+- **Stages:**
+  1. Load session state (line 197)
+  2. Migrate shadow branch if HEAD changed (line 207)
+  3. Generate commit message from subagent type/description (lines 225-248)
+  4. Call `store.WriteTemporaryTask()` (line 251)
+  5. Track touched files in session state (line 276)
+
+- **Incremental vs Final:**
+  - **Incremental** (IsIncremental=true): When PostToolUse fires for TodoWrite/Edit/Write during task execution
+    - Commit name: `NNN-{tool-use-id}.json`
+    - Message: `[Incremental][dev] task #1: Edit config.yaml`
+  - **Final** (IsIncremental=false): When subagent completes
+    - Commit name: `checkpoint.json`
+    - Message: `[Task] dev: "Build and test the feature"`
+
+---
+
+### 6. PHASE MACHINE ACTION HANDLERS
+
+**File:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/strategy/manual_commit_hooks.go:691-870`
+
+#### HandleCondense (called on EventGitCommit from any phase)
+```
+Pseudocode:
+  if shouldCondenseWithOverlapCheck():
+    condenseAndUpdateState()  // Writes to entire/checkpoints/v1
+  else:
+    updateBaseCommitIfChanged()  // Track HEAD for future commits
+```
+**Line 753-804:** `shouldCondenseWithOverlapCheck()` logic
+
+#### HandleCondenseIfFilesTouched (called on EventCompaction, EventGitCommit when ENDED+files)
+```
+Pseudocode:
+  if len(state.FilesTouched) &gt; 0 &amp;&amp; shouldCondenseWithOverlapCheck():
+    condenseAndUpdateState()
+  else:
+    updateBaseCommitIfChanged()
+```
+
+---
+
+### 7. WHEN EACH TYPE OF CHECKPOINT IS CREATED
+
+| Checkpoint Type | Trigger | Location | File Path | Created By |
+|---|---|---|---|---|
+| **Session step** (most turns) | TurnEnd | Shadow branch | `entire/&lt;base&gt;-&lt;worktree-id&gt;` | `SaveStep()` |
+| **Session condensed** | PostCommit hook + EventGitCommit | Git storage | `entire/checkpoints/v1/&lt;id[:2]&gt;/&lt;id[2:]&gt;/` | `HandleCondense()` |
+| **Task checkpoint** | SubagentEnd | Shadow branch | `entire/&lt;base&gt;-&lt;worktree-id&gt;` | `SaveTaskStep()` |
+| **Task condensed** | PostCommit (if parent commit has trailer) | Git storage | Same as session | PostCommit processes task metadata from shadow |
+| **Eager condense** | SessionEnd hook | Git storage | Same as session | `CondenseAndMarkFullyCondensed()` |
+| **Mid-turn compaction** | PreCompress hook | Git storage | Same as session | `EventCompaction` → `HandleCondenseIfFilesTouched()` |
+
+---
+
+### 8. GUARDS &amp; CONDITIONS
+
+**Temporary (shadow) checkpoints:**
+- ✅ Always written on TurnEnd (unless deduped: no changes)
+- ✅ Always written on SubagentEnd (if files changed)
+- ❌ Skipped if no file changes
+
+**Condensed (permanent) checkpoints:**
+- ❌ Skipped if no transcript AND no files
+- ❌ Skipped during rebase/cherry-pick/revert
+- ✅ ACTIVE + recent interaction: Auto-condense (no overlap check)
+- ❌ Read-only ACTIVE: Skip if other sessions claim committed files
+- ❌ Stale ACTIVE/IDLE/ENDED: Require file overlap evidence
+- ❌ ENDED + no files: Discard (don't condense)
+
+**Compaction-triggered condensation:**
+- ✅ Fires on `EventCompaction` (PreCompress hook)
+- ✅ Condenses only if `FilesTouched` non-empty
+- ✅ Stays in ACTIVE phase (unlike TurnEnd)
+- ✅ Resets transcript offset after truncation
+
+---
+
+### 9. SAMPLE AGENT INTEGRATION: Claude Code
+
+**File:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/claudecode/hooks.go:46-132`
+
+Claude Code installs 7 hooks:
+1. `SessionStart` → `handleLifecycleSessionStart()`
+2. `SessionEnd` → `handleLifecycleSessionEnd()` → **eager condense**
+3. `Stop` → Unused (legacy)
+4. `UserPromptSubmit` → Captures prompt text
+5. `PreTask` → `handleLifecycleSubagentStart()`
+6. `PostTask` → `handleLifecycleSubagentEnd()`
+7. `PostTodo` → Incremental task checkpoints
+
+---
+
+### 10. KEY FILES &amp; LINE CITATIONS
+
+| Topic | File | Lines |
+|---|---|---|
+| Strategy interface | `strategy.go` | 120-243 |
+| Phase machine | `session/phase.go` | 15-273 |
+| Lifecycle dispatcher | `lifecycle.go` | 1-62 |
+| TurnEnd handler | `lifecycle.go` | 279-590 |
+| CompactionHandler | `lifecycle.go` | 592-622 |
+| SessionEnd handler | `lifecycle.go` | 625-661 |
+| SubagentEnd handler | `lifecycle.go` | 682-811 |
+| SaveStep impl | `manual_commit_git.go` | 24-186 |
+| SaveTaskStep impl | `manual_commit_git.go` | 190-315 |
+| PrepareCommitMsg hook | `manual_commit_hooks.go` | 355-553 |
+| PostCommit hook | `manual_commit_hooks.go` | 875-1040 |
+| HandleCondense | `manual_commit_hooks.go` | 691-716 |
+| HandleCondenseIfFilesTouched | `manual_commit_hooks.go` | 719-745 |
+| shouldCondenseWithOverlapCheck | `manual_commit_hooks.go` | 753-804 |
+| CondenseSession | `manual_commit_condensation.go` | 123+ |
+
+---
+
+### Summary: Checkpoint Lifecycle
+
+**`temporary` checkpoint (shadow branch):**
+1. Agent calls `PostToolUse[Task]` hook on subagent completion → `SaveTaskStep()` writes task checkpoint
+2. Agent calls `Stop` hook → `handleLifecycleTurnEnd()` → `SaveStep()` writes session checkpoint
+3. Shadow branch stores metadata in unrelated commit tree for fast access
+
+**`condensed` checkpoint (permanent git storage):**
+1. User makes git commit → `PostCommit` hook reads trailer → fires `EventGitCommit`
+2. Phase machine transitions session state and emits `ActionCondense` / `ActionCondenseIfFilesTouched`
+3. Handler calls `CondenseSession()` which:
+   - Reads shadow branch (or live transcript if no shadow)
+   - Extracts transcript &amp; metadata
+   - Writes to `entire/checkpoints/v1/` (git subtree)
+   - Updates session state (FullyCondensed flag)
+4. Shadow branch deleted if session condensed and no longer active
+
+**`eager` condensation:**
+- On `SessionEnd` hook: Immediately condense before PostCommit can process it
+- On `PreCompress` hook: Condense current progress mid-turn if files changed
+
+The design ensures:
+- Fast checkpoint writes during agent execution (shadow branch)
+- Deferred permanent condensation triggered by user commits
+- Guards against read-only sessions and stale sessions being incorrectly attributed
+- Backward compatibility with older commit-only workflows</result>
+<usage><total_tokens>69546</total_tokens><tool_uses>37</tool_uses><duration_ms>111616</duration_ms></usage>
+</task-notification>
+
+---
+
+<task-notification>
+<task-id>abd2eb9f6534bc17d</task-id>
+<tool-use-id>REDACTED</tool-use-id>
+<output-file>/tmp/claude-1000/-home-minttea-codebases-entireio--cli/6a15e975-f479-4067-9c66-6b3f5e8e4e1b/tasks/abd2eb9f6534bc17d.output</output-file>
+<status>completed</status>
+<summary>Agent "Agent step documentation flow" completed</summary>
+<result>Perfect! Now I have a comprehensive understanding. Let me create the detailed technical summary.
+
+## Structured Technical Summary: Agent Activity Documentation in Entire CLI
+
+Based on my investigation of the Entire CLI codebase, here's how agents' steps, prompts, and activities are captured and stored in checkpoints:
+
+---
+
+### 1. TRANSCRIPT INGESTION &amp; NORMALIZATION
+
+**Agent Interface Methods:**
+- `ReadTranscript(sessionRef string)` — `/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/agent.go:48`
+- `GetSessionDir(repoPath string)` — `/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/agent.go:65`
+- `ResolveSessionFile(sessionDir, agentSessionID string)` — `/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/agent.go:68`
+
+**Per-Agent Implementations:**
+
+| Agent | Transcript Format | Location | File Pattern |
+|-------|-------------------|----------|--------------|
+| **Claude Code** | JSONL (one JSON object per line) | `~/.claude/projects/&lt;sanitized-path&gt;/` | `&lt;session-id&gt;.jsonl` |
+| **Gemini CLI** | JSON (message array) | `~/.gemini/sessions/` | `session-&lt;date&gt;-&lt;shortid&gt;.json` |
+| **Cursor** | (TBD) | (TBD) | (TBD) |
+| **Vogon (canary)** | JSONL | `~/.vogon/sessions/` (test-only) | `&lt;session-id&gt;.jsonl` |
+
+**Claude Code Path Resolution:**
+- `GetSessionDir()` — `/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/claudecode/claude.go:95-108`
+  - Returns `~/.claude/projects/&lt;sanitized-repo-path&gt;/`
+  - Sanitization converts non-alphanumeric chars to dashes
+- `ResolveSessionFile()` — `/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/claudecode/claude.go:87-89`
+  - Resolves to `&lt;sessionDir&gt;/&lt;sessionID&gt;.jsonl`
+- `ReadTranscript()` — `/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/claudecode/lifecycle.go:76-83`
+  - Directly `os.ReadFile()` the JSONL file
+
+**Normalization:** Each agent preserves its native format initially. The transcript is copied verbatim into the checkpoint's `/full/current` branch in the Entire metadata tree. No conversion to a standard format occurs at ingestion; agents provide their raw transcript bytes to the checkpoint writer.
+
+---
+
+### 2. THE AGENT INTERFACE
+
+**Core Agent Interface Definition:**
+`/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/agent.go:21-78`
+
+**Identity Methods (required):**
+- `Name()` — Registry key (e.g., `"claude-code"`)
+- `Type()` — Human-readable type (e.g., `"Claude Code"`)
+- `Description()` — UI description
+- `IsPreview()` — Stability indicator
+- `DetectPresence(ctx)` — Check if agent is configured
+- `ProtectedDirs()` — Dirs to exclude from rewind/deletion
+
+**Transcript Storage Methods (required):**
+- `ReadTranscript(sessionRef)` — Load raw bytes from agent's transcript file
+- `ChunkTranscript(ctx, content, maxSize)` — Split transcript if exceeds size (format-aware)
+- `ReassembleTranscript(chunks)` — Recombine chunks (format-aware)
+
+**Legacy Methods (required for now, moving to optional interfaces):**
+- `GetSessionID(input)` — Extract session ID from hook
+- `GetSessionDir(repoPath)` — Discover agent's session directory
+- `ResolveSessionFile(sessionDir, ID)` — Construct transcript file path
+- `ReadSession(input)` — Load `AgentSession` with metadata
+- `WriteSession(ctx, session)` — Persist session for resumption
+- `FormatResumeCommand(sessionID)` — Command to resume a session
+
+**Optional Interfaces:**
+
+| Interface | Purpose | Example |
+|-----------|---------|---------|
+| `HookSupport` | Lifecycle hooks &amp; event parsing | Claude Code, Cursor |
+| `TranscriptAnalyzer` | Parse transcripts for file/token extraction | Claude, Gemini |
+| `PromptExtractor` | Extract user prompts from transcript | Claude, Gemini |
+| `TokenCalculator` | Compute token usage from transcript | Claude (via subagent-aware) |
+| `TranscriptPreparer` | Flush/materialize transcript before read | Claude Code (waits for async flush) |
+| `SubagentAwareExtractor` | Include subagent contributions in files/tokens | Claude Code |
+| `TranscriptCompactor` | Generate Entire Transcript Format directly | (future) |
+| `HookResponseWriter` | Output messages via agent's protocol | Claude Code (JSON to stdout) |
+| `TestOnly` | Exclude from user-facing `entire enable` | Vogon canary |
+| `SessionBaseDirProvider` | Provide base dir for cross-project search | Claude Code (~/.claude/projects) |
+
+---
+
+### 3. PROMPT CAPTURE
+
+**Prompt File Path:** `prompt.txt` (constant in `/home/minttea/codebases/entireio--cli/cmd/entire/cli/paths/paths.go:29`)
+
+**Capture Timing:** Per-turn (TurnStart event)
+
+**Write Location:** 
+- **During session:** `~/.entire/metadata/&lt;session-id&gt;/prompt.txt` (filesystem)
+- **In checkpoint:** `&lt;checkpoint-id[:2]&gt;/&lt;checkpoint-id[2:]&gt;/&lt;session-index&gt;/prompt.txt` on `entire/checkpoints/v1` orphan branch
+
+**Capture Code:**
+`/home/minttea/codebases/entireio--cli/cmd/entire/cli/lifecycle.go:235-256` (`handleLifecycleTurnStart`)
+- Appends user prompt to session's `prompt.txt` on filesystem
+- Multiple prompts separated by `"\n\n---\n\n"` for multi-turn support
+- Event.Prompt comes from hook's `UserPromptSubmit` event
+- Raw prompt (no sanitization at capture; redaction happens at commit time via `redact.JSONLBytes`)
+
+**Example Hook Input (Claude Code):**
+```json
+{
+  "session_id": "2025-12-01-abc-123-def",
+  "transcript_path": "/home/user/.claude/projects/my-repo/abc-123-def.jsonl",
+  "prompt": "Create function A"
+}
+```
+
+---
+
+### 4. TOOL CALL / STEP CAPTURE
+
+**Hook Events for Tool Invocations:**
+- `PreToolUse` (HookNamePreTask) — Fires when agent calls a tool (e.g., Task, Edit, Write)
+- `PostToolUse` (HookNamePostTask) — Fires when tool completes with result
+- `PostTodo` (HookNamePostTodo) — Special case for todos (no lifecycle action)
+
+**Parsed Event Types:**
+- `SubagentStart` (`TurnStart` semantically; fires on `PreTask`)
+- `SubagentEnd` (`TurnEnd` semantically; fires on `PostTask`)
+
+**Event Structure:**
+`/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/event.go:71-129`
+- `ToolUseID` — Unique identifier for this tool invocation
+- `ToolInput` — Raw JSON of tool input (e.g., `{"description": "...", "subagent_type": "dev"}`)
+- `SubagentID` — Subagent instance identifier (from tool response)
+- `ModifiedFiles` — Optional: files modified by subagent (if provided by hook)
+
+**Step Recording Path:**
+1. `handleLifecycleTurnEnd` (lifecycle.go) is called after agent finishes
+2. Extracts modified files from transcript via `TranscriptAnalyzer.ExtractModifiedFilesFromOffset()`
+3. Calculates token usage via `TokenCalculator.CalculateTotalTokenUsage()`
+4. Calls `strategy.SaveStep(ctx, StepContext{...})` — `/home/minttea/codebases/entireio--cli/cmd/entire/cli/strategy/manual_commit_git.go:24-186`
+5. SaveStep → `checkpoint.GitStore.WriteTemporary()` → creates shadow branch commit with full state + metadata
+
+**Checkpoint Storage:**
+Shadow branches: `entire/&lt;base-commit-hash&gt;` (temporary, for intra-session rewind)
+- Contains full code state at checkpoint time
+- Metadata directory in tree: `.entire/metadata/&lt;session-id&gt;/`
+  - `full.jsonl` — Transcript (v1 format; raw copy of agent's transcript)
+  - `prompt.txt` — User prompts for this session
+  - `metadata.json` — Session metadata (CheckpointSummary, CommittedMetadata)
+
+---
+
+### 5. SUBAGENT TRANSCRIPT CAPTURE
+
+**Subagent Checkpoints Structure:**
+- **Path:** `tasks/&lt;tool-use-id&gt;/` within session metadata directory
+- **Subagent Transcript:** `agent-&lt;agent-id&gt;.jsonl` (if captured)
+
+**Lifecycle:**
+1. `handleLifecycleSubagentStart` (`lifecycle.go`) — Event from `PreTask` hook
+2. Agent (Claude Code) spawns subagent and calls Task tool
+3. Subagent runs independently, writing its own transcript file
+4. `handleLifecycleSubagentEnd` (`lifecycle.go`) — Event from `PostTask` hook with:
+   - `ToolUseID` — Task tool's use ID
+   - `SubagentID` — Subagent instance ID (from tool_response.agentId)
+   - `ToolInput` — Full Task tool input (includes description, subagent_type)
+   - `ModifiedFiles` — Subagent-modified files (if provided by hook)
+
+**Task Checkpoint Save:**
+`/home/minttea/codebases/entireio--cli/cmd/entire/cli/strategy/manual_commit_git.go:190-315` (`SaveTaskStep`)
+1. Calls `checkpoint.GitStore.WriteTemporaryTask()` with:
+   - `SessionID` — Main session ID
+   - `ToolUseID` — Unique task ID
+   - `SubagentTranscriptPath` — Path to subagent's transcript (e.g., ~/.claude/projects/xxx/subagent-abc.jsonl)
+   - `ModifiedFiles` — Files modified by subagent
+2. Creates metadata at `tasks/&lt;tool-use-id&gt;/`:
+   - `checkpoint.json` — TaskCheckpoint with session ID, tool use ID, checkpoint UUID
+   - `prompt.txt` — Subagent task description (via `WriteTaskPrompt()` in metadata.go)
+   - `agent-&lt;id&gt;.jsonl` — Copy of subagent's transcript (via `CopyAgentTranscript()`)
+
+**Example Task Metadata:**
+```json
+{
+  "session_id": "2025-12-01-abc-123-def",
+  "tool_use_id": "tool-call-xyz",
+  "checkpoint_uuid": "uuid-for-rewind",
+  "agent_id": "subagent-instance-id"
+}
+```
+
+---
+
+### 6. VOGON CANARY AGENT
+
+**Location:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/vogon/`
+
+**Purpose:** Minimal, deterministic E2E test agent with no API calls. Exercises full checkpoint/hook lifecycle.
+
+**What Vogon Writes During a Turn:**
+
+**Session Start (vogon_test.go pattern):**
+- Hook input: `{"session_id": "...", "transcript_path": "/path/to/transcript.jsonl", "model": "test-model"}`
+- Event: `SessionStart` event with SessionRef pointing to JSONL file
+
+**User Prompt Submit (TurnStart):**
+- Hook input: `{"session_id": "...", "transcript_path": "...", "prompt": "test prompt", "model": "test-model"}`
+- Event: `TurnStart` with Prompt captured
+
+**Stop Hook (TurnEnd):**
+- Hook input: `{"session_id": "...", "transcript_path": "...", "model": "test-model"}`
+- Event: `TurnEnd` with no additional data
+
+**Session End:**
+- Hook input: same as stop
+- Event: `SessionEnd`
+
+**Implementation Details:**
+- `ParseHookEvent()` — `/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/vogon/hooks.go:37-95`
+  - Maps 4 hooks (session-start, user-prompt-submit, stop, session-end) to normalized events
+  - Returns `nil` for unknown hooks (no lifecycle action)
+- `HookSupport` methods — minimal (no-op InstallHooks, AreHooksInstalled returns false)
+- `ChunkTranscript()` — Uses JSONL chunking (line-boundary aware)
+- `ReassembleTranscript()` — Concatenates JSONL chunks with newlines
+
+**Minimal Transcript Format (JSONL):**
+Each line is a JSON object representing one transcript entry:
+```jsonl
+{"type":"message","role":"user","content":"test prompt"}
+{"type":"message","role":"assistant","content":"response"}
+{"type":"hook_progress","hook":"stop"}
+```
+
+---
+
+### 7. TOKEN AGGREGATES &amp; METADATA
+
+**Token Usage Structure:**
+`/home/minttea/codebases/entireio--cli/cmd/entire/cli/agent/types.go:46-61`
+
+```go
+type TokenUsage struct {
+    InputTokens int              // Fresh tokens (not from cache)
+    CacheCreationTokens int      // Tokens written to cache
+    CacheReadTokens int          // Tokens read from cache (discounted)
+    OutputTokens int             // Generated tokens
+    APICallCount int             // Total API calls made
+    SubagentTokens *TokenUsage   // Nested subagent usage (recursive)
+}
+```
+
+**Capture Path:**
+1. `handleLifecycleTurnEnd` extracts token usage from transcript:
+   - For Claude: `CalculateTotalTokenUsage()` parses JSONL for usage entries
+   - For Gemini: Similar parsing of JSON messages
+2. Accumulates across turns: `accumulateTokenUsage()` in `/home/minttea/codebases/entireio--cli/cmd/entire/cli/strategy/manual_commit_git.go:341-358`
+3. Stores in session state: `SessionState.TokenUsage` 
+
+**Storage in Checkpoints:**
+- **Committed Metadata:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/checkpoint/checkpoint.go:465`
+  - `CommittedMetadata.TokenUsage` — Session's total token usage
+- **Checkpoint Summary:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/checkpoint/checkpoint.go:528`
+  - `CheckpointSummary.TokenUsage` — Aggregated across all sessions in multi-session checkpoints
+- **Session Metrics:** `/home/minttea/codebases/entireio--cli/cmd/entire/cli/checkpoint/checkpoint.go:534-540`
+  - Hook-provided metrics from agents (Cursor): DurationMs, TurnCount, ContextTokens, ContextWindowSize
+
+**Status Command Display:**
+`/home/minttea/codebases/entireio--cli/cmd/entire/cli/status.go:357-359`
+- Reads token usage from checkpoint metadata
+- Displays as "tokens X.Xk" (e.g., "tokens 245.3k")
+- Helper: `totalTokens()` sums all token types from `agent.TokenUsage`
+
+---
+
+### 8. PATH FROM "AGENT DOES THING" → "ENTIRE RECORDS IT" → "CHECKPOINT STORAGE"
+
+**Example: Claude Code Turn**
+
+```
+Agent Action: User submits prompt → Claude fires hook
+     ↓
+Hook Input: JSON via stdin
+  {"session_id":"2025-12-01-abc-123","transcript_path":"~/.claude/projects/foo/abc-123.jsonl","prompt":"Create function A"}
+     ↓
+entire hooks claude-code user-prompt-submit
+     ↓
+ParseHookEvent (claudecode/lifecycle.go:113-124) → Event{Type: TurnStart, Prompt: "Create function A", SessionRef: "..."}
+     ↓
+DispatchLifecycleEvent (lifecycle.go:31-61) → handleLifecycleTurnStart
+     ↓
+Write prompt to fs: ~/.entire/metadata/&lt;session-id&gt;/prompt.txt (lifecycle.go:242)
+Initialize session state in ~/.entire/metadata/&lt;session-id&gt;/session.json
+     ↓
+Agent works, calls Edit/Write tools, fires stop hook
+     ↓
+entire hooks claude-code stop
+     ↓
+ParseHookEvent → Event{Type: TurnEnd, SessionRef: "..."}
+     ↓
+DispatchLifecycleEvent → handleLifecycleTurnEnd (lifecycle.go:279+)
+     ↓
+[Validation]
+  - Ensure transcript exists (fileExists check)
+  - Ensure repo has commits (IsEmptyRepository check)
+     ↓
+[Extraction] (TranscriptAnalyzer.ExtractModifiedFilesFromOffset)
+  - Read Claude's JSONL line-by-line from StepTranscriptStart offset
+  - Find all Write/Edit tool calls → extract file paths
+  - Return list + currentPosition
+     ↓
+[File Detection]
+  - git status to find new/modified/deleted files
+  - Cross-reference with extracted file list
+  - Filter out workspace noise (.git, node_modules, etc.)
+     ↓
+[Token Calculation] (TokenCalculator.CalculateTotalTokenUsage)
+  - Scan transcript for token_usage entries
+  - Accumulate from StepTranscriptStart
+     ↓
+SaveStep(ctx, StepContext{
+    SessionID: "2025-12-01-abc-123",
+    ModifiedFiles: ["src/foo.ts", "src/bar.ts"],
+    NewFiles: ["tests/foo.test.ts"],
+    DeletedFiles: [],
+    TranscriptPath: "~/.claude/projects/foo/abc-123.jsonl",
+    CommitMessage: "Create function A",
+    TokenUsage: &amp;TokenUsage{InputTokens: 500, ...},
+})
+     ↓
+[SaveStep] (manual_commit_git.go:24-186)
+  - Load session state from ~/.entire/metadata/&lt;session-id&gt;/session.json
+  - Check if HEAD changed (migration needed)
+  - Call checkpoint.GitStore.WriteTemporary()
+     ↓
+[WriteTemporary] (creates shadow branch commit)
+  - Branch name: entire/&lt;base-commit-short-hash&gt;
+  - Tree structure:
+      .entire/metadata/&lt;session-id&gt;/
+        ├── full.jsonl          ← Copy of ~/.claude/projects/foo/abc-123.jsonl
+        ├── prompt.txt          ← "Create function A\n\n---\n\n..."
+        └── metadata.json       ← CommittedMetadata
+      &lt;repo-files&gt;/             ← Full state snapshot
+  - Create commit on shadow branch
+     ↓
+[Update Session State]
+  - Increment StepCount
+  - Append PromptAttribution
+  - Accumulate TokenUsage
+  - Merge FilesTouched
+  - Save ~/.entire/metadata/&lt;session-id&gt;/session.json
+     ↓
+[Finalization] (at session-stop time)
+  Call strategy.CondenseSession() → Writes checkpoint to entire/checkpoints/v1 orphan branch:
+     ↓
+&lt;checkpoint-id[:2]&gt;/&lt;checkpoint-id[2:]&gt;/
+  ├── metadata.json                          ← CheckpointSummary (aggregated stats)
+  ├── 0/                                     ← Session 0
+  │   ├── metadata.json                     ← CommittedMetadata (session-specific)
+  │   ├── full.jsonl                        ← Raw JSONL transcript (v1 format)
+  │   ├── prompt.txt                        ← User prompts
+  │   ├── content_hash.txt                  ← sha256 of transcript
+  │   └── tasks/                            ← Task checkpoints (if any)
+  │       └── &lt;tool-use-id&gt;/
+  │           ├── checkpoint.json           ← TaskCheckpoint metadata
+  │           ├── prompt.txt                ← Task description
+  │           └── agent-&lt;subagent-id&gt;.jsonl ← Subagent transcript
+  └── 1/                                     ← Session 1 (multi-session)
+      ├── metadata.json
+      ├── full.jsonl
+      └── prompt.txt
+```
+
+---
+
+### 9. KEY FILE PATHS &amp; CITATIONS
+
+| What | File | Key Function |
+|------|------|--------------|
+| Agent interface | `/agent/agent.go:21-78` | Core interface definition |
+| Event types | `/agent/event.go:11-43` | EventType enum; SessionStart, TurnEnd, SubagentEnd, etc. |
+| Hook parsing | `/agent/claudecode/lifecycle.go:52-94` | ParseHookEvent for Claude |
+| Prompt write (fs) | `/lifecycle.go:235-256` | handleLifecycleTurnStart: write to prompt.txt |
+| Turn end handler | `/lifecycle.go:279+` | handleLifecycleTurnEnd: orchestrate extraction + save |
+| SaveStep | `/strategy/manual_commit_git.go:24-186` | Write temporary checkpoint to shadow branch |
+| SaveTaskStep | `/strategy/manual_commit_git.go:190-315` | Write task checkpoint with subagent transcript |
+| Session state | `/strategy/session_state.go` | SessionState: persists StepCount, TokenUsage, FilesTouched |
+| Checkpoint schema | `/checkpoint/checkpoint.go:430-530` | CommittedMetadata, CheckpointSummary, TokenUsage |
+| V2 Write (committed) | `/checkpoint/v2_committed.go:36-52` | WriteCommitted: dual-write to /main and /full/current |
+| Transcript chunking | `/checkpoint/checkpoint.go:356+` | PrecomputedTranscriptBlobs, ChunkTranscript |
+| Status (token display) | `/status.go:357-359` | totalTokens() helper, formatTokenCount() |
+| Metadata write | `/metadata.go:31-91` | WriteTaskCheckpoint, WriteTaskPrompt, CopyAgentTranscript |
+
+---
+
+### 10. CROSS-AGENT COMPATIBILITY
+
+All agents implement the same interface; `entire` handles differences via:
+- **Format-aware chunking:** `ChunkTranscript()` handles JSONL (Claude) vs JSON (Gemini)
+- **Format-aware analysis:** `TranscriptAnalyzer` implementation varies per agent
+- **Format-aware token calculation:** Agents parse their native transcript format
+- **Hook parsing:** Each agent's `ParseHookEvent()` translates native hooks → normalized `Event`
+
+This abstraction allows strategies like `ManualCommitStrategy` to remain agent-agnostic while supporting multiple agents simultaneously.</result>
+<usage><total_tokens>81117</total_tokens><tool_uses>49</tool_uses><duration_ms>180453</duration_ms></usage>
+</task-notification>
+
+---
+
+Does this mean all of the transcripts are on the Git shadow branch?
+
+---
+
+How do I make checkpoints?
+
+---
+
+Running `entire checkpoint list` does not list anything.
+
+---
+
+Then I can see this on the web UI?
