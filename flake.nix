@@ -43,13 +43,13 @@
 
       # Extra CLI tools available in the dev shell
       devTools = pkgs: with pkgs; [
-        gopls                # LSP
-        gotools              # goimports, godoc, etc.
-        go-tools             # staticcheck
-        delve                # debugger
-        ast-grep             # structural code search and lint
-        golangci-lint        # linter suite
-        sqlite               # CLI for inspecting analytics store
+        gopls # LSP
+        gotools # goimports, godoc, etc.
+        go-tools # staticcheck
+        delve # debugger
+        ast-grep # structural code search and lint
+        golangci-lint # linter suite
+        sqlite # CLI for inspecting analytics store
         # protobuf           # protoc
         # protoc-gen-go      # protobuf Go codegen
         # temporal-cli       # Temporal dev server
@@ -89,7 +89,8 @@
               config.allowUnfree = true;
             };
 
-            goPackage = if goAttr != null
+            goPackage =
+              if goAttr != null
               then pkgs.${goAttr}
               else pkgs.go;
 
@@ -126,10 +127,12 @@
               shellHook = ''
                 echo "Go $(go version | cut -d' ' -f3) dev shell"
                 export CGO_ENABLED=1
+                export PATH="$HOME/go/bin/:$PATH"
               '';
             };
 
-          in {
+          in
+          {
             packages.default = package;
             packages.${pname} = package;
 
